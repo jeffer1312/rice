@@ -6,6 +6,7 @@ import QtQuick.Layouts
 import Quickshell
 import Quickshell.Widgets
 import Quickshell.Wayland
+import Quickshell.Hyprland
 import qs.services
 import qs.modules.common
 import qs.modules.common.widgets
@@ -13,6 +14,7 @@ import qs.modules.common.functions
 
 Item {
     id: root
+    readonly property HyprlandMonitor monitor: Hyprland.monitorFor(root.QsWindow.window?.screen)
     property real maxWindowPreviewHeight: 200
     property real maxWindowPreviewWidth: 300
     property real windowControlsHeight: 30
@@ -48,7 +50,11 @@ Item {
 
         model: ScriptModel {
             objectProp: "appId"
-            values: TaskbarApps.apps
+            values: TaskbarApps.apps.map(app => ({
+                appId: app.appId,
+                pinned: app.pinned,
+                toplevels: app.toplevels.filter(t => HyprlandData.clientForToplevel(t)?.monitor === root.monitor?.id)
+            })).filter(app => app.pinned || app.appId === "SEPARATOR" || app.toplevels.length > 0)
         }
         delegate: DockAppButton {
             required property var modelData
