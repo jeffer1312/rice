@@ -11,7 +11,7 @@ hl.on("hyprland.start", function ()
     -- o scope junto (OOMPolicy=stop). O watchdog mede o RSS do processo qs, nao
     -- do grupo: app aberto pela barra nao conta, e a barra reinicia sozinha se
     -- vazar/duplicar. systemd-oomd cobre o resto do sistema.
-    hl.exec_cmd("qs -c $qsConfig")
+    hl.exec_cmd("qs --no-detailed-logs -c $qsConfig")
     hl.exec_cmd("$HOME/.config/hypr/rice/scripts/qs-watchdog.sh $qsConfig 2500 60")
     -- Vazamento de descritores do EIS no xdg-desktop-portal-hyprland
     -- (hyprwm/xdg-desktop-portal-hyprland#419, sem correcao). Cada travessia do

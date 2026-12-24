@@ -32,9 +32,9 @@ log() { logger -t qs-watchdog "$*"; }
 # config e a padrao "ii"; "qs -n -c hangar" continua fora.
 qs_pattern() {
 	if [ "${CONFIG}" = "ii" ]; then
-		echo "(^|/)(qs|quickshell)( -c ii)?$"
+		echo "(^|/)(qs|quickshell)( --no-detailed-logs)?( -c ii)?$"
 	else
-		echo "(^|/)(qs|quickshell) -c ${CONFIG}$"
+		echo "(^|/)(qs|quickshell)( --no-detailed-logs)? -c ${CONFIG}$"
 	fi
 }
 qs_pids() { pgrep -f "$(qs_pattern)" 2>/dev/null; }
@@ -57,7 +57,7 @@ restart_bar() {
 	pkill -f "$(qs_pattern)"
 	sleep 2
 	pkill -9 -f "$(qs_pattern)" 2>/dev/null
-	setsid qs -c "${CONFIG}" >/dev/null 2>&1 &
+	setsid qs --no-detailed-logs -c "${CONFIG}" >/dev/null 2>&1 &
 }
 
 self_test() {
@@ -87,23 +87,25 @@ self_test() {
 	# REGRESSAO: a barra do boot aparece como "quickshell -c ii" (qs e symlink
 	# pra quickshell). O padrao TEM que casar as duas formas, senao o watchdog
 	# fica cego pra barra do boot - que e o caso que mais importa.
-	local tmpdir fake
+	local tmpdir fake flag
 	tmpdir=$(mktemp -d) || { echo "FALHA: mktemp"; return 1; }
 	printf '#!/bin/bash\nsleep 5\n' >"${tmpdir}/quickshell"
 	chmod +x "${tmpdir}/quickshell"
-	"${tmpdir}/quickshell" -c "${CONFIG}" >/dev/null 2>&1 &
-	fake=$!
-	sleep 1
-	if kill -0 "$fake" 2>/dev/null; then
-		if qs_pids | grep -qx "$fake"; then
-			echo "ok: forma 'quickshell -c ${CONFIG}' e detectada"
+	for flag in "" "--no-detailed-logs"; do
+		"${tmpdir}/quickshell" $flag -c "${CONFIG}" >/dev/null 2>&1 &
+		fake=$!
+		sleep 1
+		if kill -0 "$fake" 2>/dev/null; then
+			if qs_pids | grep -qx "$fake"; then
+				echo "ok: forma 'quickshell $flag -c ${CONFIG}' e detectada"
+			else
+				echo "FALHA: forma 'quickshell $flag -c ${CONFIG}' NAO detectada"; fails=1
+			fi
 		else
-			echo "FALHA: forma 'quickshell -c ${CONFIG}' NAO detectada"; fails=1
+			echo "FALHA: processo de teste nao subiu"; fails=1
 		fi
-	else
-		echo "FALHA: processo de teste nao subiu"; fails=1
-	fi
-	kill "$fake" 2>/dev/null
+		kill "$fake" 2>/dev/null
+	done
 	rm -rf "${tmpdir}"
 	[ "$fails" -eq 0 ] && echo "SELF-TEST OK" || echo "SELF-TEST FALHOU"
 	return "$fails"

@@ -50,9 +50,9 @@ export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-$(ls /run/user/$(id -u) 2>/dev/null |
 # instancia nova e deixava a velha duplicando a barra.
 qs_pattern() {
 	if [ "${CONFIG}" = "ii" ]; then
-		echo "(^|/)(qs|quickshell)( -c ii)?$"
+		echo "(^|/)(qs|quickshell)( --no-detailed-logs)?( -c ii)?$"
 	else
-		echo "(^|/)(qs|quickshell) -c ${CONFIG}$"
+		echo "(^|/)(qs|quickshell)( --no-detailed-logs)? -c ${CONFIG}$"
 	fi
 }
 qs_pids() { pgrep -f "$(qs_pattern)" 2>/dev/null; }
@@ -97,8 +97,10 @@ stop_qs() {
 
 # setsid solta do shell do keybind: sem isso o qs morre junto quando o Hyprland
 # encerra o exec.
+# O log detalhado nao tem limite e fica em /run/user/UID (RAM, 2,4 GB): cheia, o
+# systemd nao cria processo e nada mais abre.
 start_qs() {
-	setsid qs -c "$CONFIG" >/dev/null 2>&1 </dev/null &
+	setsid qs --no-detailed-logs -c "$CONFIG" >/dev/null 2>&1 </dev/null &
 	for _ in $(seq 25); do
 		sleep 0.4
 		[ -n "$(qs_pids)" ] && { log "qs -c ${CONFIG} subiu (pid $(qs_pids | head -1))"; return 0; }
