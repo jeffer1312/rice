@@ -16,6 +16,17 @@ hl.bind("SUPER + SUPER_L", hl.dsp.global("quickshell:searchToggleRelease"), { de
 hl.bind("SUPER + SUPER_R", hl.dsp.global("quickshell:searchToggleRelease"))
 hl.bind("SUPER + SUPER_L", hl.dsp.exec_cmd(qsIsAlive .. " || pkill fuzzel || fuzzel"))
 hl.bind("SUPER + SUPER_R", hl.dsp.exec_cmd(qsIsAlive .. " || pkill fuzzel || fuzzel"))
+-- Super+tecla cancela o "abrir busca ao soltar o Super"; o bind catchall só é aceito dentro de submap.
+hl.on("input.keyboard.key", function(keycode, _, state)
+    if state == 1 and keycode ~= 133 and keycode ~= 134
+        and (hl.is_key_down("Super_L") or hl.is_key_down("Super_R")) then
+        hl.dispatch(hl.dsp.global("quickshell:searchToggleReleaseInterrupt"))
+    end
+end)
+hl.bind("SUPER + mouse:272", hl.dsp.global("quickshell:searchToggleReleaseInterrupt"),
+    { ignore_mods = true, transparent = true, non_consuming = true })
+hl.bind("SUPER + mouse:273", hl.dsp.global("quickshell:searchToggleReleaseInterrupt"),
+    { ignore_mods = true, transparent = true, non_consuming = true })
 
 hl.bind("SUPER_L", hl.dsp.global("quickshell:workspaceNumber"), { ignore_mods = true, transparent = true })
 hl.bind("SUPER_R", hl.dsp.global("quickshell:workspaceNumber"), { ignore_mods = true, transparent = true })
