@@ -43,8 +43,13 @@ def stat(pid):
 
 
 def children(pid):
-    pids = read(f"/proc/{pid}/task/{pid}/children").split()
-    return [info[0] for child in pids if (info := stat(child))]
+    """Names of the direct children. Per thread, because cargo and rustc start programs from workers."""
+    lists = [read(path) for path in glob.glob(f"/proc/{pid}/task/*/children")]
+    return [info[0] for child in " ".join(lists).split() if (info := stat(child))]
+
+
+def is_build_script(name):
+    return name.startswith(("build-script", "build_script"))
 
 
 def options(args):
@@ -89,7 +94,7 @@ class Step:
 
     def previous_parts(self, since):
         """How many object files the last finished run of this same target had."""
-        for target in glob.glob(f"{glob.escape(self.incremental)}/{self.crate}-*") if self.incremental else []:
+        for target in self.targets() if self.incremental else []:
             sessions = [d for d in glob.glob(glob.escape(target) + "/s-*") if os.path.isdir(d)]
             try:
                 if not any(d.endswith("-working") and os.stat(d).st_ctime >= since for d in sessions):
@@ -100,14 +105,28 @@ class Step:
                 continue
         return 0
 
+    def targets(self):
+        """The incremental folder this rustc holds locked, or every one that could be it."""
+        for fd in glob.glob(f"/proc/{self.pid}/fd/*"):
+            try:
+                path = os.readlink(fd)
+            except OSError:
+                continue
+            if path.startswith(self.incremental + "/") and path.endswith(".lock"):
+                return [os.path.dirname(path)]
+        return glob.glob(f"{glob.escape(self.incremental)}/{self.crate}-*")
+
     def files(self, boot):
         """Names of what this run wrote so far. ctime, because reused parts are hard links to old files."""
         names = []
+        stems = {self.prefix, self.crate, "lib" + self.prefix}
+        if self.library:
+            stems.add("lib" + self.crate)
         try:
             with os.scandir(self.out_dir) as entries:
                 for entry in entries:
                     try:
-                        if self.crate in entry.name and entry.stat(follow_symlinks=False).st_ctime >= boot + self.born - 1:
+                        if entry.name.split(".")[0] in stems and entry.stat(follow_symlinks=False).st_ctime >= boot + self.born - 1:
                             names.append(entry.name)
                     except OSError:
                         continue  # rustc removes its parts at the end
@@ -129,8 +148,12 @@ class Step:
 
     def succeeded(self, boot):
         """Whether the final file is there; an error or a cancelled build leaves only the parts."""
-        wanted = (".rmeta",) if not self.links else LIBRARIES if self.library else ("",)
-        return any(name.endswith(wanted) and not name.endswith((".o", ".d")) for name in self.files(boot))
+        names = self.files(boot)
+        if not self.links:
+            return any(name.endswith(".rmeta") for name in names)
+        if self.library:
+            return any(name.endswith(LIBRARIES) for name in names)
+        return any(not name.endswith((".o", ".d", ".rmeta", ".rlib")) for name in names)
 
 
 class Run:
@@ -170,6 +193,7 @@ class Builds:
         self.asleep += slept
         pids = {int(name) for name in os.listdir("/proc") if name.isdigit()}
         for pid, run in list(self.runs.items()):
+            run.seen += slept
             for step in run.steps:
                 step.slept += slept
             for step_pid in [p for p in run.running if p not in pids]:
@@ -182,7 +206,7 @@ class Builds:
                 self.known[pid] = times + 1
                 self.inspect(pid)
         for pid, run in list(self.runs.items()):
-            if run.running or any(name.startswith("build-script") for name in children(pid)):
+            if run.running or any(map(is_build_script, children(pid))):
                 run.seen = self.uptime
             elif pid not in pids or self.uptime - run.seen > IDLE_LIMIT:
                 self.finish(run)
@@ -197,6 +221,8 @@ class Builds:
             above = stat(parent)
             if not above or above[0] == "cargo":
                 break
+            if is_build_script(above[0]):
+                return  # only probing what the compiler supports; failing is normal there
             parent = above[1]
         if not above or above[0] != "cargo":
             return
