@@ -3,7 +3,6 @@ import qs.modules.common.widgets
 import qs.services
 import QtQuick
 import QtQuick.Layouts
-import Quickshell
 
 StyledPopup {
     id: root
@@ -69,17 +68,19 @@ StyledPopup {
         return ({
             memory: Translation.tr("Out of memory"),
             disk: Translation.tr("Disk"),
+            heat: Translation.tr("Heat"),
             slow: Translation.tr("Processor slowed down"),
             cpu: Translation.tr("Processor")
         })[cause] ?? "";
     }
     function causeIcon(cause) {
-        return ({ memory: "memory_alt", disk: "hard_drive", slow: "thermostat", cpu: "memory" })[cause] ?? "check_circle";
+        return ({ memory: "memory_alt", disk: "hard_drive", heat: "thermostat", slow: "speed", cpu: "memory" })[cause] ?? "check_circle";
     }
 
     readonly property string causeTitle: ({
         memory: Translation.tr("Memory ran out and the PC is waiting for swap"),
         disk: Translation.tr("The disk is holding the PC back, not the processor"),
+        heat: Translation.tr("Heat is slowing the processor down"),
         slow: Translation.tr("The processor is full and running below its normal speed"),
         cpu: Translation.tr("The processor is at its limit")
     })[cause] ?? Translation.tr("Nothing is holding the PC back right now")
@@ -89,6 +90,7 @@ StyledPopup {
         const facts = ({
             memory: Translation.tr("%1 coming back from swap.").arg(rate(machine.swapIn)),
             disk: Translation.tr("%1 working, %2 stopped waiting for the disk.").arg(percent(cpuWork)).arg(percent(cpuWait)),
+            heat: Translation.tr("%1 °C, running at %2 of %3 GHz.").arg(Math.round(machine.cpuTemp)).arg(fixed(machine.ghz, 1)).arg(fixed(machine.maxGhz, 1)),
             slow: Translation.tr("%1 GHz, the normal is %2 GHz.").arg(fixed(machine.ghz, 1)).arg(fixed(machine.baseGhz, 1)),
             cpu: Translation.tr("%1 in use.").arg(percent(cpuWork))
         })[cause] ?? Translation.tr("%1 of the processor in use.").arg(percent(cpuWork));
@@ -218,7 +220,8 @@ StyledPopup {
 
     component GroupRow: Rectangle {
         id: groupRow
-        required property var modelData
+        required property int index
+        readonly property var modelData: root.rows[index] ?? ({ id: "", name: "", icon: "", detail: "", openedBy: "", age: 0, count: 0, main: 0, cpu: 0, mem: 0, swap: 0, disk: 0, rows: [] })
         readonly property bool expandable: modelData.rows.length > 0
         readonly property bool expanded: expandable && root.expandedId === modelData.id
         readonly property string countText: {
@@ -260,6 +263,8 @@ StyledPopup {
                     color: Appearance.colors.colSubtext
                 }
                 StyledText {
+                    Layout.maximumWidth: 300
+                    elide: Text.ElideRight
                     text: Translation.tr(groupRow.modelData.name)
                     font.pixelSize: Appearance.font.pixelSize.smallie
                     color: Appearance.colors.colOnLayer1
@@ -293,6 +298,8 @@ StyledPopup {
                     spacing: 8
 
                     StyledText {
+                        Layout.maximumWidth: 300
+                        elide: Text.ElideRight
                         text: processRow.modelData.name || Translation.tr("Commands that already finished")
                         font.pixelSize: Appearance.font.pixelSize.smaller
                         color: Appearance.colors.colOnLayer1
@@ -468,15 +475,18 @@ StyledPopup {
                     points: ResourceUsage.historyLength
                 }
                 Note {
+                    visible: (root.machine?.memory.swapTotal ?? 0) > 0
                     alert: ResourceUsage.swapUsedPercentage * 100 >= Config.options.bar.resources.swapWarningThreshold
                     text: Translation.tr("Swap %1 of %2").arg(root.gb(root.totals.swap)).arg(root.gb(root.machine?.memory.swapTotal ?? 0))
                 }
                 Note {
                     readonly property real onDisk: root.machine?.memory.swapOnDisk ?? 0
+                    visible: root.totals.swap > 0
                     alert: onDisk > 0
                     text: onDisk > 0 ? Translation.tr("%1 of it on the disk").arg(root.gb(onDisk)) : Translation.tr("all compressed in RAM")
                 }
                 Note {
+                    visible: (root.machine?.memory.swapTotal ?? 0) > 0
                     readonly property real moving: (root.machine?.swapIn ?? 0) + (root.machine?.swapOut ?? 0)
                     alert: root.cause === "memory"
                     text: moving >= 52429 ? Translation.tr("moving %1 now").arg(root.rate(moving)) : Translation.tr("nothing moving now")
@@ -553,10 +563,8 @@ StyledPopup {
                 text: Translation.tr("Measuring...")
             }
             Repeater {
-                model: ScriptModel {
-                    values: root.rows
-                    objectProp: "id"
-                }
+                // By position, so an update refreshes the rows in place instead of rebuilding them.
+                model: root.rows.length
                 delegate: GroupRow {}
             }
         }

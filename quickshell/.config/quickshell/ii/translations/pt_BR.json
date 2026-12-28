@@ -835,5 +835,9 @@
   "Build": "Compilação",
   "Linux kernel": "Sistema (kernel)",
   "Files in /tmp": "Arquivos em /tmp (ficam na RAM)",
-  "Bar (qs)": "Barra (qs)"
+  "Bar (qs)": "Barra (qs)",
+  "Heat": "Calor",
+  "Heat is slowing the processor down": "O calor está freando o processador",
+  "%1 °C, running at %2 of %3 GHz.": "%1 °C, rodando a %2 de %3 GHz.",
+  "a system process": "um processo do sistema"
 }

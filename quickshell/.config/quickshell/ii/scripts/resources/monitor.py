@@ -76,7 +76,6 @@ def find_sensor(chip, label):
 CPU_SENSOR = find_sensor("coretemp", "Package") or find_sensor("k10temp", "Tctl")
 DISK_SENSOR = find_sensor("nvme", "Composite")
 FREQ_DIRS = glob.glob("/sys/devices/system/cpu/cpu[0-9]*/cpufreq")
-DISKS = [os.path.basename(os.path.dirname(p)) for p in glob.glob("/sys/block/*/device")]
 
 
 def average_ghz(name):
@@ -102,20 +101,20 @@ def pressure(kind, level):
 def machine():
     """Cumulative counters of the whole machine."""
     cpu = [int(x) for x in read("/proc/stat").split("\n", 1)[0].split()[1:9]]
-    disk = [0, 0, 0]
+    # Listed every time: a USB disk can show up after the bar started.
+    physical = {path.split("/")[3] for path in glob.glob("/sys/block/*/device")}
+    disks = {}
     for line in read("/proc/diskstats").splitlines():
         p = line.split()
-        if p[2] in DISKS:
-            disk = [disk[0] + int(p[5]) * 512, disk[1] + int(p[9]) * 512, max(disk[2], int(p[12]))]
+        if p[2] in physical:
+            disks[p[2]] = (int(p[5]) * 512, int(p[9]) * 512, int(p[12]))
     vm = fields("/proc/vmstat")
     return {
         "at": time.monotonic(),
         "total": sum(cpu),
         "idle": cpu[3],
         "wait": cpu[4],
-        "read": disk[0],
-        "write": disk[1],
-        "busy": disk[2],
+        "disks": disks,
         "swapIn": vm.get("pswpin", 0) * PAGE,
         "swapOut": vm.get("pswpout", 0) * PAGE,
         "throttle": number("/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_total_time_ms"),
@@ -128,7 +127,11 @@ def machine():
 def rates(old, new):
     ticks = max(1, new["total"] - old["total"])
     seconds = max(0.001, new["at"] - old["at"])
-    per_second = {k: max(0, new[k] - old[k]) / seconds for k in ("read", "write", "swapIn", "swapOut", "throttle")}
+    per_second = {k: max(0, new[k] - old[k]) / seconds for k in ("swapIn", "swapOut", "throttle")}
+    disks = [
+        [max(0, b - a) / seconds for a, b in zip(old["disks"][name], new["disks"][name])]
+        for name in new["disks"] if name in old["disks"]
+    ]
     # Pressure counters are in microseconds, the disk one in milliseconds.
     stalled = {k: max(0, new[k] - old[k]) / seconds / 1e4 for k in ("psiCpu", "psiMem", "psiIo")}
     wait = 100 * max(0, new["wait"] - old["wait"]) / ticks
@@ -138,7 +141,9 @@ def rates(old, new):
         **stalled,
         "work": max(0, 100 - wait - idle),
         "wait": wait,
-        "busy": min(100, max(0, new["busy"] - old["busy"]) / seconds / 10),
+        "read": sum(d[0] for d in disks),
+        "write": sum(d[1] for d in disks),
+        "busy": min(100, max((d[2] for d in disks), default=0) / 10),
     }
 
 
@@ -147,7 +152,9 @@ def find_cause(r, ghz):
         return "memory"
     if r["psiIo"] >= 20 or r["wait"] >= 40:
         return "disk"
-    if r["work"] >= 80 and (r["throttle"] >= 50 or 0 < ghz < BASE_GHZ):
+    if r["work"] >= 80 and r["throttle"] >= 50:
+        return "heat"
+    if r["work"] >= 80 and 0 < ghz < BASE_GHZ:
         return "slow"
     if r["work"] >= 90 and r["psiCpu"] >= 30:
         return "cpu"
@@ -265,7 +272,12 @@ class Owners:
     def label(self, pid, p):
         if p["name"] not in INTERPRETERS:
             return p["name"]
-        for arg in self.cmdline(pid, p)[1:]:
+        args = self.cmdline(pid, p)[1:]
+        for i, arg in enumerate(args):
+            if arg == "-m" and i + 1 < len(args):
+                return args[i + 1]
+            if arg in ("-c", "-e", "-p", "--eval") or re.fullmatch(r"-[a-z]*c", arg):
+                return p["name"]
             if not arg.startswith("-") and "/" in arg and len(arg) < 200:
                 return os.path.basename(arg.rstrip("/")) or p["name"]
         return p["name"]
@@ -324,11 +336,14 @@ class Owners:
         return title, {"name": title, "icon": icon}, ""
 
 
-def tmp_in_memory():
+def tmp_files():
+    """(bytes in RAM, bytes in swap) of a /tmp that lives in memory."""
     if not re.search(r"^\S+ /tmp tmpfs ", read("/proc/mounts"), re.M):
-        return 0
+        return 0, 0
     s = os.statvfs("/tmp")
-    return (s.f_blocks - s.f_bfree) * s.f_frsize
+    size = (s.f_blocks - s.f_bfree) * s.f_frsize
+    in_ram = min(size, fields("/proc/meminfo").get("Shmem", 0) * 1024)
+    return in_ram, size - in_ram
 
 
 def group(old, new, ticks, seconds, owners):
@@ -354,11 +369,11 @@ def group(old, new, ticks, seconds, owners):
         add_row(g, label, detail, values, 1)
         if dead:
             add_row(g, "", "", {"cpu": 100 * dead / ticks, "mem": 0, "swap": 0, "disk": 0}, 0)
-    tmp = tmp_in_memory()
-    if tmp:
+    tmp, tmp_swapped = tmp_files()
+    if tmp or tmp_swapped:
         groups["tmp"] = {
             "id": "tmp", "name": "Files in /tmp", "icon": "folder", "detail": "", "openedBy": "", "age": 0,
-            "count": 0, "main": 0, "cpu": 0, "mem": tmp, "swap": 0, "disk": 0, "rows": {},
+            "count": 0, "main": 0, "cpu": 0, "mem": tmp, "swap": tmp_swapped, "disk": 0, "rows": {},
         }
     return groups
 
@@ -387,11 +402,16 @@ def biggest(groups):
     return out
 
 
-def culprit(groups, cause):
+def culprit(groups, cause, disk_rate):
     metric = {"memory": "mem", "disk": "disk"}.get(cause, "cpu")
     candidates = [g for g in groups.values() if g["id"] != "kernel"]
     top = max(candidates, key=lambda g: g[metric], default=None)
-    return {"name": top["name"], "detail": top["detail"]} if top and top[metric] > 0 else None
+    if not top or top[metric] <= 0:
+        return None
+    if cause == "disk" and top["disk"] < disk_rate / 2:
+        # Disk use of other users' processes is not readable, so nobody listed explains the total.
+        return {"name": "a system process", "detail": ""}
+    return {"name": top["name"], "detail": top["detail"]}
 
 
 class Monitor:
@@ -400,7 +420,9 @@ class Monitor:
         self.owners = Owners()
         self.procs = None
         self.procs_at = None
+        self.disk_rate = 0
         self.watching = False
+        self.cause = ""
         self.events = []
         self.pending = 0
         self.quiet = 0
@@ -413,6 +435,8 @@ class Monitor:
         self.owners.forget(self.procs)
         if before is None:
             return None
+        flow = rates(at, now)
+        self.disk_rate = flow["read"] + flow["write"]
         return group(before, self.procs, max(1, now["total"] - at["total"]), max(0.001, now["at"] - at["at"]),
                      self.owners)
 
@@ -443,29 +467,36 @@ class Monitor:
         self.pending = self.quiet = 0
         if groups is None:
             groups = self.fresh_groups()
-        event = {"cause": cause, "start": now - INTERVAL, "end": 0, "culprit": culprit(groups, cause)}
+        event = {"cause": cause, "start": now - INTERVAL, "end": 0, "culprit": culprit(groups, cause, self.disk_rate)}
         self.events = [event, *self.events][:MAX_EVENTS]
 
-    def tick(self, first_look=False):
+    def tick(self):
         self.history.append(machine())
-        last = rates(self.history[-2], self.history[-1])
-        # Averaged over the last ticks so a single busy moment is not reported as a slowdown.
         ghz = average_ghz("scaling_cur_freq")
-        cause = find_cause(rates(self.history[0], self.history[-1]), ghz)
-        groups = None
-        if self.watching:
-            groups = self.fresh_groups() if first_look else self.scan()
-        else:
+        # Averaged over the last ticks so a single busy moment is not reported as a slowdown.
+        self.cause = find_cause(rates(self.history[0], self.history[-1]), ghz)
+        groups = self.scan() if self.watching else None
+        self.track(self.cause, groups)
+        if not self.watching:
             self.procs = None
-        if not first_look:
-            self.track(cause, groups)
+        self.report(rates(self.history[-2], self.history[-1]), ghz, groups)
+
+    def first_look(self):
+        """Fills a popup that just opened, outside the regular ticks and their history."""
+        before = machine()
+        groups = self.fresh_groups()
+        self.report(rates(before, machine()), average_ghz("scaling_cur_freq"), groups, extra=True)
+
+    def report(self, last, ghz, groups, extra=False):
+        cause = self.cause
         cpu_temp, cpu_limit = temperature(CPU_SENSOR)
         disk_temp, disk_limit = temperature(DISK_SENSOR)
         space = os.statvfs("/")
         out = {
             **last,
             "cause": cause,
-            "culprit": culprit(groups, cause) if groups else None,
+            "extra": extra,
+            "culprit": culprit(groups, cause, self.disk_rate) if groups else None,
             "ghz": ghz, "baseGhz": BASE_GHZ, "maxGhz": MAX_GHZ,
             "cpuTemp": cpu_temp, "cpuLimit": cpu_limit, "diskTemp": disk_temp, "diskLimit": disk_limit,
             "diskFree": space.f_bavail * space.f_frsize, "diskTotal": space.f_blocks * space.f_frsize,
@@ -478,18 +509,24 @@ class Monitor:
 
     def run(self):
         next_tick = time.monotonic() + INTERVAL
+        unread = b""
         while True:
             ready, _, _ = select.select([sys.stdin], [], [], max(0, next_tick - time.monotonic()))
             if not ready:
                 next_tick = time.monotonic() + INTERVAL
                 self.tick()
                 continue
-            line = sys.stdin.readline()
-            if not line:
+            # Unbuffered on purpose: select() cannot see lines waiting in sys.stdin's buffer.
+            data = os.read(sys.stdin.fileno(), 4096)
+            if not data:
                 return
-            was_watching, self.watching = self.watching, line.strip() == "watch"
-            if self.watching and not was_watching:
-                self.tick(first_look=True)
+            *commands, unread = (unread + data).split(b"\n")
+            if not commands:
+                continue
+            self.watching = commands[-1].strip() == b"watch"
+            if self.watching:
+                self.first_look()
+                next_tick = time.monotonic() + INTERVAL
 
 
 if __name__ == "__main__":

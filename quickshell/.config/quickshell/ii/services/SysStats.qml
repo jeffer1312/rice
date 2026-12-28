@@ -48,12 +48,17 @@ Singleton {
         stdinEnabled: true
         command: ["python3", "-I", FileUtils.trimFileProtocol(Quickshell.shellPath("scripts/resources/monitor.py"))]
         onStarted: if (root.groupsEnabled) write("watch\n")
-        onExited: monitorRestart.start()
+        onExited: {
+            root.machine = null;
+            root.groups = [];
+            monitorRestart.start();
+        }
         stdout: SplitParser {
             onRead: line => {
                 const next = JSON.parse(line);
                 root.machine = next;
                 if (next.groups && root.groupsEnabled) root.groups = next.groups;
+                if (next.extra) return;
                 root.diskHistory = [...root.diskHistory, next.read + next.write].slice(-root.historyLength);
                 root.tempHistory = [...root.tempHistory, Math.min(1, next.cpuTemp / (next.cpuLimit || 100))].slice(-root.historyLength);
             }
