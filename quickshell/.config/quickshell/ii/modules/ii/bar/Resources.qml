@@ -57,7 +57,10 @@ MouseArea {
 
     }
 
+    onPressed: resourcesPopup.pinned = !resourcesPopup.pinned
+
     ResourcesPopup {
+        id: resourcesPopup
         hoverTarget: root
     }
 }

@@ -3,6 +3,7 @@ pragma Singleton
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import qs.modules.common.functions
 
 Singleton {
     id: root
@@ -26,6 +27,43 @@ Singleton {
     readonly property bool procsEnabled: procsWatchers > 0
     property var topCpu: []
     property var topMem: []
+
+    // Latest line of scripts/resources/monitor.py. It always reports the machine totals and the last
+    // slowdowns; the per-app groups only come while a popup is open, because they scan every process.
+    property var machine: null
+    property var groups: []
+    property int groupWatchers: 0
+    readonly property bool groupsEnabled: groupWatchers > 0
+    property list<real> diskHistory: [] // bytes/s
+    property list<real> tempHistory: [] // 0-1 of the processor's limit
+
+    onGroupsEnabledChanged: {
+        if (monitorProc.running) monitorProc.write(groupsEnabled ? "watch\n" : "idle\n");
+        if (!groupsEnabled) groups = [];
+    }
+
+    Process {
+        id: monitorProc
+        running: true
+        stdinEnabled: true
+        command: ["python3", "-I", FileUtils.trimFileProtocol(Quickshell.shellPath("scripts/resources/monitor.py"))]
+        onStarted: if (root.groupsEnabled) write("watch\n")
+        onExited: monitorRestart.start()
+        stdout: SplitParser {
+            onRead: line => {
+                const next = JSON.parse(line);
+                root.machine = next;
+                if (next.groups && root.groupsEnabled) root.groups = next.groups;
+                root.diskHistory = [...root.diskHistory, next.read + next.write].slice(-root.historyLength);
+                root.tempHistory = [...root.tempHistory, Math.min(1, next.cpuTemp / (next.cpuLimit || 100))].slice(-root.historyLength);
+            }
+        }
+    }
+    Timer {
+        id: monitorRestart
+        interval: 10000
+        onTriggered: monitorProc.running = true
+    }
 
     // Network rates (bytes/s) + history for graphs
     readonly property int historyLength: 40

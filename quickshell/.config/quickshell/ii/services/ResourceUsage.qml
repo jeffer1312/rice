@@ -21,7 +21,9 @@ Singleton {
     property real swapUsedPercentage: swapTotal > 0 ? (swapUsed / swapTotal) : 0
     property real cpuUsage: 0
     property var previousCpuStats
+    property real cpuWait: 0 // share of time idle only because the disk has not answered
     property list<real> cpuCoreUsage: []
+    property list<real> cpuCoreWait: []
     property var previousCoreStats: []
     property bool gpuAvailable: false
     property real gpuUsage: 0
@@ -34,6 +36,7 @@ Singleton {
 
     readonly property int historyLength: Config?.options.resources.historyLength ?? 60
     property list<real> cpuUsageHistory: []
+    property list<real> cpuWaitHistory: []
     property list<real> memoryUsageHistory: []
     property list<real> swapUsageHistory: []
     property list<real> gpuUsageHistory: []
@@ -60,6 +63,12 @@ Singleton {
             cpuUsageHistory.shift()
         }
     }
+    function updateCpuWaitHistory() {
+        cpuWaitHistory = [...cpuWaitHistory, cpuWait]
+        if (cpuWaitHistory.length > historyLength) {
+            cpuWaitHistory.shift()
+        }
+    }
     function updateGpuUsageHistory() {
         gpuUsageHistory = [...gpuUsageHistory, gpuUsage]
         if (gpuUsageHistory.length > historyLength) {
@@ -69,6 +78,7 @@ Singleton {
     function updateHistories() {
         updateMemoryUsageHistory()
         updateSwapUsageHistory()
+        updateCpuWaitHistory()
         updateCpuUsageHistory()
         updateGpuUsageHistory()
     }
@@ -96,35 +106,43 @@ Singleton {
                 const stats = cpuLine.slice(1).map(Number)
                 const total = stats.reduce((a, b) => a + b, 0)
                 const idle = stats[3]
+                const wait = stats[4]
 
                 if (previousCpuStats) {
                     const totalDiff = total - previousCpuStats.total
                     const idleDiff = idle - previousCpuStats.idle
-                    cpuUsage = totalDiff > 0 ? (1 - idleDiff / totalDiff) : 0
+                    cpuWait = totalDiff > 0 ? Math.max(0, wait - previousCpuStats.wait) / totalDiff : 0
+                    cpuUsage = totalDiff > 0 ? Math.max(0, 1 - idleDiff / totalDiff - cpuWait) : 0
                 }
 
-                previousCpuStats = { total, idle }
+                previousCpuStats = { total, idle, wait }
             }
 
             // Per-core lines: cpu0 .. cpuN
             const coreLines = textStat.match(/^cpu\d+\s+.*$/gm) ?? []
             const nextCoreStats = []
             const nextCoreUsage = []
+            const nextCoreWait = []
             for (let i = 0; i < coreLines.length; i++) {
                 const stats = coreLines[i].trim().split(/\s+/).slice(1).map(Number)
                 const total = stats.reduce((a, b) => a + b, 0)
                 const idle = stats[3]
+                const wait = stats[4]
                 const prev = previousCoreStats[i]
                 if (prev) {
                     const totalDiff = total - prev.total
                     const idleDiff = idle - prev.idle
-                    nextCoreUsage.push(totalDiff > 0 ? (1 - idleDiff / totalDiff) : 0)
+                    const waitShare = totalDiff > 0 ? Math.max(0, wait - prev.wait) / totalDiff : 0
+                    nextCoreWait.push(waitShare)
+                    nextCoreUsage.push(totalDiff > 0 ? Math.max(0, 1 - idleDiff / totalDiff - waitShare) : 0)
                 } else {
+                    nextCoreWait.push(0)
                     nextCoreUsage.push(0)
                 }
-                nextCoreStats.push({ total, idle })
+                nextCoreStats.push({ total, idle, wait })
             }
             previousCoreStats = nextCoreStats
+            cpuCoreWait = nextCoreWait
             cpuCoreUsage = nextCoreUsage
 
             root.updateHistories()

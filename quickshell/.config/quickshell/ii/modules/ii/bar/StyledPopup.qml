@@ -12,8 +12,9 @@ LazyLoader {
     property Item hoverTarget
     default property Item contentItem
     property real popupBackgroundMargin: 0
+    property bool pinned: false
 
-    active: hoverTarget && hoverTarget.containsMouse
+    active: pinned || (hoverTarget && hoverTarget.containsMouse)
 
     component: PanelWindow {
         id: popupWindow
@@ -35,10 +36,13 @@ LazyLoader {
         exclusiveZone: 0
         margins {
             left: {
-                if (!Config.options.bar.vertical) return root.QsWindow?.mapFromItem(
-                    root.hoverTarget, 
-                    (root.hoverTarget.width - popupBackground.implicitWidth) / 2, 0
-                ).x;
+                if (!Config.options.bar.vertical) {
+                    const x = root.QsWindow?.mapFromItem(
+                        root.hoverTarget, 
+                        (root.hoverTarget.width - popupBackground.implicitWidth) / 2, 0
+                    ).x;
+                    return Math.max(0, Math.min(x, (popupWindow.screen?.width ?? Infinity) - popupWindow.implicitWidth));
+                }
                 return Appearance.sizes.verticalBarWidth
             }
             top: {

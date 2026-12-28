@@ -12,7 +12,13 @@ MouseArea {
     implicitHeight: Appearance.sizes.barHeight
     hoverEnabled: !Config.options.bar.tooltips.clickToShow
 
-    onPressed: {
+    acceptedButtons: Qt.LeftButton | Qt.RightButton
+
+    onPressed: event => {
+        if (event.button === Qt.LeftButton) {
+            resourcesPopup.pinned = !resourcesPopup.pinned;
+            return;
+        }
         GlobalStates.controlCenterTab = 4;
         GlobalStates.controlCenterOpen = !GlobalStates.controlCenterOpen;
     }
@@ -56,6 +62,7 @@ MouseArea {
             entryIcon: "memory"
             entryText: Math.round(ResourceUsage.cpuUsage * 100) + "%"
             warning: ResourceUsage.cpuUsage > (Config.options.bar.resources.cpuWarningThreshold / 100)
+                || (SysStats.machine?.cause ?? "") !== ""
             textWidth: 32
         }
         SysMonEntry {
@@ -74,6 +81,7 @@ MouseArea {
     }
 
     ResourcesPopup {
+        id: resourcesPopup
         hoverTarget: root
     }
 }
