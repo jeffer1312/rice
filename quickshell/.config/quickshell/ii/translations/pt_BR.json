@@ -839,5 +839,14 @@
   "Heat": "Calor",
   "Heat is slowing the processor down": "O calor está freando o processador",
   "%1 °C, running at %2 of %3 GHz.": "%1 °C, rodando a %2 de %3 GHz.",
-  "a system process": "um processo do sistema"
+  "a system process": "um processo do sistema",
+  "putting the program together": "montando o programa",
+  "analyzing the code": "analisando o código",
+  "generating code": "gerando código",
+  "taking longer than usual": "demorando mais que o normal",
+  "less than 1 min left": "falta menos de 1 min",
+  "about %1 left": "faltam uns %1",
+  "Compiling %1 for %2": "Compilando %1 há %2",
+  "%1 more at the same time": "mais %1 ao mesmo tempo",
+  "the time left appears after one complete build": "o tempo restante aparece depois de um build completo"
 }

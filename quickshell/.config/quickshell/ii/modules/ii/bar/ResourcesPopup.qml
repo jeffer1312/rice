@@ -60,6 +60,16 @@ StyledPopup {
         if (seconds < 3600) return Math.round(seconds / 60) + " min";
         return Math.floor(seconds / 3600) + " h " + Math.round(seconds % 3600 / 60) + " min";
     }
+    function buildPhase(build) {
+        if (build.phase === "linking") return Translation.tr("putting the program together");
+        if (build.phase === "analyzing") return Translation.tr("analyzing the code");
+        return Translation.tr("generating code") + (build.percent !== null ? " " + build.percent + "%" : "");
+    }
+    function buildLeft(build) {
+        if (build.left === null) return "";
+        if (build.left < 0) return Translation.tr("taking longer than usual");
+        return build.left < 60 ? Translation.tr("less than 1 min left") : Translation.tr("about %1 left").arg(duration(build.left));
+    }
     function who(culprit) {
         if (!culprit) return "";
         return Translation.tr(culprit.name) + (culprit.detail ? " (" + culprit.detail + ")" : "");
@@ -224,6 +234,7 @@ StyledPopup {
         readonly property var modelData: root.rows[index] ?? ({ id: "", name: "", icon: "", detail: "", openedBy: "", age: 0, count: 0, main: 0, cpu: 0, mem: 0, swap: 0, disk: 0, rows: [] })
         readonly property bool expandable: modelData.rows.length > 0
         readonly property bool expanded: expandable && root.expandedId === modelData.id
+        readonly property var build: root.machine?.builds?.find(b => "build:" + b.project === modelData.id) ?? null
         readonly property string countText: {
             if (modelData.main > 1 && modelData.icon === "smart_toy") return Translation.tr("%1 sessions").arg(modelData.main);
             return modelData.count > 1 ? Translation.tr("%1 processes").arg(modelData.count) : "";
@@ -270,7 +281,9 @@ StyledPopup {
                     color: Appearance.colors.colOnLayer1
                 }
                 Note {
-                    text: groupRow.modelData.detail || groupRow.countText
+                    text: groupRow.build
+                        ? [groupRow.modelData.detail, root.buildPhase(groupRow.build), root.buildLeft(groupRow.build)].filter(part => part).join(" · ")
+                        : groupRow.modelData.detail || groupRow.countText
                 }
                 Rectangle {
                     implicitWidth: 62
@@ -312,6 +325,16 @@ StyledPopup {
                     }
                     Cells { values: processRow.modelData; dim: true }
                 }
+            }
+
+            Note {
+                visible: groupRow.expanded && groupRow.build !== null
+                Layout.leftMargin: 25
+                text: groupRow.build ? [
+                    Translation.tr("Compiling %1 for %2").arg(groupRow.build.crate).arg(root.duration(groupRow.build.stepElapsed)),
+                    groupRow.build.others > 0 ? Translation.tr("%1 more at the same time").arg(groupRow.build.others) : "",
+                    groupRow.build.left === null ? Translation.tr("the time left appears after one complete build") : ""
+                ].filter(part => part).join(" · ") : ""
             }
 
             Note {

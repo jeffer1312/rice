@@ -13,6 +13,10 @@ import select
 import sys
 import time
 
+sys.dont_write_bytecode = True  # quickshell watches this folder
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from builds import Builds
+
 INTERVAL = 3
 HZ = os.sysconf("SC_CLK_TCK")
 PAGE = os.sysconf("SC_PAGE_SIZE")
@@ -431,6 +435,7 @@ class Monitor:
     def __init__(self):
         self.history = collections.deque([machine()], maxlen=4)
         self.owners = Owners()
+        self.builds = Builds(self.owners)
         self.procs = None
         self.procs_at = None
         self.disk_rate = 0
@@ -505,6 +510,7 @@ class Monitor:
 
     def report(self, last, ghz, groups, extra=False):
         cause = self.cause
+        self.builds.poll()
         cpu_temp, cpu_limit = temperature(CPU_SENSOR)
         disk_temp, disk_limit = temperature(DISK_SENSOR)
         space = os.statvfs("/")
@@ -518,6 +524,7 @@ class Monitor:
             "diskFree": space.f_bavail * space.f_frsize, "diskTotal": space.f_blocks * space.f_frsize,
             "memory": memory(),
             "events": self.events[:3],
+            "builds": self.builds.report(),
         }
         if groups is not None:
             out["groups"] = biggest(groups)
