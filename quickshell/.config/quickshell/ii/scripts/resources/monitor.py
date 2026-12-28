@@ -93,6 +93,11 @@ def temperature(sensor):
     return number(sensor + "_input") / 1000, number(sensor + "_crit") / 1000
 
 
+def near_limit():
+    now, limit = temperature(CPU_SENSOR)
+    return limit > 0 and now >= limit - 10
+
+
 def pressure(kind, level):
     match = re.search(rf"^{level} .*total=(\d+)", read("/proc/pressure/" + kind), re.M)
     return int(match[1]) if match else 0
@@ -147,14 +152,17 @@ def rates(old, new):
     }
 
 
-def find_cause(r, ghz):
+def find_cause(r, ghz, near_limit):
     if r["psiMem"] >= 10 or (r["swapIn"] >= 20 << 20 and r["psiMem"] >= 5):
         return "memory"
     if r["psiIo"] >= 20 or r["wait"] >= 40:
         return "disk"
-    if r["work"] >= 80 and r["throttle"] >= 50:
+    below_normal = 0 < ghz < BASE_GHZ
+    # The kernel only adds to the throttle counter when an episode ends, so a long one shows up as
+    # a low clock next to the temperature limit.
+    if r["work"] >= 80 and (r["throttle"] >= 50 or (below_normal and near_limit)):
         return "heat"
-    if r["work"] >= 80 and 0 < ghz < BASE_GHZ:
+    if r["work"] >= 80 and below_normal:
         return "slow"
     if r["work"] >= 90 and r["psiCpu"] >= 30:
         return "cpu"
@@ -273,11 +281,16 @@ class Owners:
         if p["name"] not in INTERPRETERS:
             return p["name"]
         args = self.cmdline(pid, p)[1:]
+        python = p["name"].startswith("python")
+        shell = p["name"] in ("bash", "sh")
         for i, arg in enumerate(args):
-            if arg == "-m" and i + 1 < len(args):
+            if python and arg == "-m" and i + 1 < len(args):
                 return args[i + 1]
-            if arg in ("-c", "-e", "-p", "--eval") or re.fullmatch(r"-[a-z]*c", arg):
+            inline = re.fullmatch(r"-[a-zA-Z]*c", arg) if python or shell else arg in ("-e", "-p", "--eval", "--print")
+            if inline and p["name"] != "java":
                 return p["name"]
+            if (python or shell) and not arg.startswith("-"):
+                return os.path.basename(arg.rstrip("/"))[:60] or p["name"]
             if not arg.startswith("-") and "/" in arg and len(arg) < 200:
                 return os.path.basename(arg.rstrip("/")) or p["name"]
         return p["name"]
@@ -406,11 +419,11 @@ def culprit(groups, cause, disk_rate):
     metric = {"memory": "mem", "disk": "disk"}.get(cause, "cpu")
     candidates = [g for g in groups.values() if g["id"] != "kernel"]
     top = max(candidates, key=lambda g: g[metric], default=None)
-    if not top or top[metric] <= 0:
-        return None
-    if cause == "disk" and top["disk"] < disk_rate / 2:
+    if cause == "disk" and sum(g["disk"] for g in candidates) < disk_rate / 2:
         # Disk use of other users' processes is not readable, so nobody listed explains the total.
         return {"name": "a system process", "detail": ""}
+    if not top or top[metric] <= 0:
+        return None
     return {"name": top["name"], "detail": top["detail"]}
 
 
@@ -451,6 +464,9 @@ class Monitor:
         """Opens a slowdown after two bad ticks in a row and closes it after two good ones."""
         current = self.events[0] if self.events and not self.events[0]["end"] else None
         now = time.time()
+        if current and {cause, current["cause"]} == {"heat", "slow"}:
+            # One hot spell moves between the two; it is still the same slowdown.
+            current["cause"] = cause = "heat"
         if current and cause != current["cause"]:
             self.quiet += 1
             if self.quiet >= 2:
@@ -474,7 +490,7 @@ class Monitor:
         self.history.append(machine())
         ghz = average_ghz("scaling_cur_freq")
         # Averaged over the last ticks so a single busy moment is not reported as a slowdown.
-        self.cause = find_cause(rates(self.history[0], self.history[-1]), ghz)
+        self.cause = find_cause(rates(self.history[0], self.history[-1]), ghz, near_limit())
         groups = self.scan() if self.watching else None
         self.track(self.cause, groups)
         if not self.watching:
@@ -508,12 +524,14 @@ class Monitor:
         print(json.dumps(out), flush=True)
 
     def run(self):
-        next_tick = time.monotonic() + INTERVAL
+        last_tick = time.monotonic()
+        next_tick = last_tick + INTERVAL
         unread = b""
         while True:
             ready, _, _ = select.select([sys.stdin], [], [], max(0, next_tick - time.monotonic()))
             if not ready:
-                next_tick = time.monotonic() + INTERVAL
+                last_tick = time.monotonic()
+                next_tick = last_tick + INTERVAL
                 self.tick()
                 continue
             # Unbuffered on purpose: select() cannot see lines waiting in sys.stdin's buffer.
@@ -526,7 +544,8 @@ class Monitor:
             self.watching = commands[-1].strip() == b"watch"
             if self.watching:
                 self.first_look()
-                next_tick = time.monotonic() + INTERVAL
+                # Leaves the next scan a full second to compare, without letting hovers starve the ticks.
+                next_tick = min(max(next_tick, time.monotonic() + 1), last_tick + 2 * INTERVAL)
 
 
 if __name__ == "__main__":

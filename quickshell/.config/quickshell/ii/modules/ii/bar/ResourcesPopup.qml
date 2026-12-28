@@ -450,7 +450,7 @@ StyledPopup {
                     text: Translation.tr("%1 of %2 GHz").arg(root.fixed(root.machine?.ghz ?? 0, 1)).arg(root.fixed(root.machine?.maxGhz ?? 0, 1))
                 }
                 Note {
-                    readonly property bool hot: (root.machine?.throttle ?? 0) >= 1
+                    readonly property bool hot: root.cause === "heat" || (root.machine?.throttle ?? 0) >= 1
                     alert: hot || root.cause === "slow"
                     text: hot ? Translation.tr("slowed down by heat")
                         : alert ? Translation.tr("below the normal speed")
