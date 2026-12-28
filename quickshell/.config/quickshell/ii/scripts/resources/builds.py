@@ -4,15 +4,19 @@ cargo hides its progress when it is not on a terminal, so this reads it from out
 running, how many of its object files were already written, and how long the same step took before.
 """
 import glob
+import hashlib
 import json
 import os
 import re
 import statistics
+import sys
 import time
 
 HZ = os.sysconf("SC_CLK_TCK")
 COMPILERS = {"rustc", "clippy-driver"}
-# Build scripts can keep cargo busy between two compilers; a test run after the build lasts longer.
+LINKERS = {"cc", "gcc", "clang", "collect2", "ld", "ld.bfd", "ld.lld", "lld", "rust-lld", "mold", "wild"}
+LIBRARIES = (".rlib", ".so", ".a", ".wasm", ".dll", ".dylib", ".lib")
+# "cargo test" and "cargo run" stay alive after the last compiler, so the build ends without them.
 IDLE_LIMIT = 60
 KEPT_RUNS = 12
 HISTORY = os.path.join(
@@ -38,6 +42,11 @@ def stat(pid):
     return text[text.index("(") + 1:end], int(f[1]), int(f[19])
 
 
+def children(pid):
+    pids = read(f"/proc/{pid}/task/{pid}/children").split()
+    return [info[0] for child in pids if (info := stat(child))]
+
+
 def options(args):
     """The rustc options this module needs; "-C name=value" ends up under its name."""
     out = {}
@@ -56,77 +65,86 @@ def options(args):
         elif arg.startswith("--"):
             arg = arg[2:]
         name, _, value = arg.partition("=")
-        if name in ("crate-name", "crate-type", "out-dir", "emit", "extra-filename", "incremental", "codegen-units",
-                    "opt-level"):
+        if name in ("crate-name", "crate-type", "out-dir", "emit", "extra-filename", "incremental", "opt-level"):
             out[name] = value
     return out
 
 
 class Step:
-    """One rustc run."""
+    """One rustc run. Times are seconds since boot, like the ones in /proc."""
 
-    def __init__(self, pid, start, opts):
+    def __init__(self, pid, born, opts):
         self.pid = pid
-        self.start = start
+        self.born = born
+        self.slept = 0
         self.crate = opts["crate-name"]
         self.out_dir = opts.get("out-dir", "")
+        self.incremental = opts.get("incremental", "")
         self.links = "link" in opts.get("emit", "link")
         self.library = opts.get("crate-type", "bin") != "bin" and "test" not in opts
         kind = "test" if "test" in opts else opts.get("crate-type", "bin")
         self.key = f"{self.crate}|{kind}|{'link' if self.links else 'check'}|{opts.get('opt-level', '0')}"
         self.prefix = self.crate + opts.get("extra-filename", "")
-        self.parts = self.expected_parts(opts) if self.links else 0
+        self.parts = 0
 
-    def expected_parts(self, opts):
-        sessions = [d for d in glob.glob(f"{opts.get('incremental') or '/nonexistent'}/{self.crate}-*/s-*")
-                    if not d.endswith("-working") and os.path.isdir(d)]
-        if sessions:
+    def previous_parts(self, since):
+        """How many object files the last finished run of this same target had."""
+        for target in glob.glob(f"{glob.escape(self.incremental)}/{self.crate}-*") if self.incremental else []:
+            sessions = [d for d in glob.glob(glob.escape(target) + "/s-*") if os.path.isdir(d)]
             try:
-                return sum(name.endswith(".o") for name in os.listdir(max(sessions, key=os.path.getmtime)))
+                if not any(d.endswith("-working") and os.stat(d).st_ctime >= since for d in sessions):
+                    continue
+                finished = [d for d in sessions if not d.endswith("-working")]
+                return sum(n.endswith(".o") for n in os.listdir(max(finished, key=os.path.getmtime))) if finished else 0
             except OSError:
-                return 0
-        units = opts.get("codegen-units", "")
-        return int(units) if units.isdigit() else 0
+                continue
+        return 0
 
-    def files(self):
+    def files(self, boot):
         """Names of what this run wrote so far. ctime, because reused parts are hard links to old files."""
+        names = []
         try:
             with os.scandir(self.out_dir) as entries:
-                return [e.name for e in entries
-                        if self.crate in e.name and e.stat(follow_symlinks=False).st_ctime >= self.start]
+                for entry in entries:
+                    try:
+                        if self.crate in entry.name and entry.stat(follow_symlinks=False).st_ctime >= boot + self.born - 1:
+                            names.append(entry.name)
+                    except OSError:
+                        continue  # rustc removes its parts at the end
         except OSError:
-            return []
+            pass
+        return names
 
-    def progress(self):
+    def progress(self, boot):
         """(phase, percent or None)."""
         if not self.links:
             return "analyzing", None
-        done = sum(name.startswith(self.prefix) and name.endswith(".rcgu.o") for name in self.files())
+        self.parts = self.parts or self.previous_parts(boot + self.born - 1)
+        done = sum(name.startswith(self.prefix) and name.endswith(".rcgu.o") for name in self.files(boot))
+        if (self.parts and done >= self.parts) or LINKERS.intersection(children(self.pid)):
+            return "linking", None
         if not done:
             return "analyzing", None
-        if self.parts and done >= self.parts:
-            return "linking", None
         return "generating", int(100 * done / self.parts) if self.parts else None
 
-    def succeeded(self):
+    def succeeded(self, boot):
         """Whether the final file is there; an error or a cancelled build leaves only the parts."""
-        wanted = (".rmeta",) if not self.links else (".rlib", ".so", ".a") if self.library else ("",)
-        return any(name.endswith(wanted) and not name.endswith((".o", ".d")) for name in self.files())
+        wanted = (".rmeta",) if not self.links else LIBRARIES if self.library else ("",)
+        return any(name.endswith(wanted) and not name.endswith((".o", ".d")) for name in self.files(boot))
 
 
 class Run:
     """One cargo command, from its first compiler to its last."""
 
-    def __init__(self, pid, start, command, project):
-        self.pid = pid
-        self.start = start
+    def __init__(self, born, command, project, group):
+        self.born = born
         self.command = command
-        self.project = project
         self.repo = project.split(" · ")[0]
+        self.group = group
         self.running = {}
-        self.last = []
         self.steps = []
-        self.seen = time.time()
+        self.failed = False
+        self.seen = 0
 
 
 class Builds:
@@ -134,16 +152,28 @@ class Builds:
         self.owners = owners
         self.runs = {}
         self.known = {}
-        self.boot = time.time() - float(read("/proc/uptime").split()[0])
+        self.refresh_clock()
+        self.asleep = self.uptime - time.monotonic()
         try:
             self.history = json.loads(read(HISTORY) or "{}")
         except ValueError:
             self.history = {}
 
+    def refresh_clock(self):
+        self.uptime = time.clock_gettime(time.CLOCK_BOOTTIME)
+        self.boot = time.time() - self.uptime
+
     def poll(self):
         """Cheap enough for every tick: only looks inside processes it has not seen twice."""
-        now = time.time()
+        self.refresh_clock()
+        slept = self.uptime - time.monotonic() - self.asleep
+        self.asleep += slept
         pids = {int(name) for name in os.listdir("/proc") if name.isdigit()}
+        for pid, run in list(self.runs.items()):
+            for step in run.steps:
+                step.slept += slept
+            for step_pid in [p for p in run.running if p not in pids]:
+                run.failed |= not run.running.pop(step_pid).succeeded(self.boot)
         self.known = {pid: times for pid, times in self.known.items() if pid in pids}
         for pid in pids:
             times = self.known.get(pid, 0)
@@ -152,12 +182,9 @@ class Builds:
                 self.known[pid] = times + 1
                 self.inspect(pid)
         for pid, run in list(self.runs.items()):
-            for step_pid in [p for p in run.running if p not in pids]:
-                del run.running[step_pid]
-            if run.running:
-                run.seen = now
-                run.last = list(run.running.values())
-            elif pid not in pids or now - run.seen > IDLE_LIMIT:
+            if run.running or any(name.startswith("build-script") for name in children(pid)):
+                run.seen = self.uptime
+            elif pid not in pids or self.uptime - run.seen > IDLE_LIMIT:
                 self.finish(run)
                 del self.runs[pid]
 
@@ -178,63 +205,83 @@ class Builds:
             return
         run = self.runs.get(parent)
         if not run:
-            run = self.runs[parent] = Run(parent, self.boot + above[2] / HZ, self.command(parent),
-                                          self.owners.project(parent))
+            run = self.runs[parent] = Run(above[2] / HZ, self.command(parent), self.owners.project(parent),
+                                          self.group(parent))
         if pid not in run.running:
-            step = Step(pid, self.boot + start / HZ, opts)
+            step = Step(pid, start / HZ, opts)
             run.running[pid] = step
             run.steps.append(step)
 
+    def group(self, pid):
+        """The popup row this build belongs to."""
+        chain = {}
+        while pid > 1 and (info := stat(pid)):
+            chain[pid] = {"name": info[0], "ppid": info[1], "start": info[2], "kernel": False}
+            pid = info[1]
+        return self.owners.owner(next(iter(chain)), chain)[0] if chain else ""
+
     @staticmethod
     def command(pid):
+        """Identifies the command without keeping it: arguments can carry tokens and passwords."""
         args = [a for a in read(f"/proc/{pid}/cmdline").split("\0") if a]
         names = [os.path.basename(a) for a in args]
         args = args[names.index("cargo") + 1:] if "cargo" in names else args[1:]
+        args = args[:args.index("--")] if "--" in args else args
         # The same build from another worktree or with another job limit is still the same build.
         text = " ".join(re.sub(r"\S*/", "", a) for a in args)
-        return re.sub(r"(^| )(-j ?\d+|--jobs[ =]\d+)", "", text)[:300]
+        text = re.sub(r"(^| )(-j ?\d+|--jobs[ =]\d+)", "", text)
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
 
     def finish(self, run):
-        if not run.last or not all(step.succeeded() for step in run.last):
+        if run.failed:
             return
         steps = self.history.setdefault(run.repo, {})
         for step in run.steps:
-            left = run.seen - step.start
-            if left < 5:
+            left = run.seen - step.born - step.slept
+            # Every package calls its build script the same, so their times would get mixed up.
+            if left < 5 or step.crate.startswith("build_script_"):
                 continue
             past = steps.setdefault(step.key, [])
             past.insert(0, {"command": run.command, "left": round(left)})
             del past[KEPT_RUNS:]
-        os.makedirs(os.path.dirname(HISTORY), exist_ok=True)
-        with open(HISTORY + ".tmp", "w") as f:
-            json.dump(self.history, f, indent=1)
-        os.replace(HISTORY + ".tmp", HISTORY)
+        try:
+            os.makedirs(os.path.dirname(HISTORY), exist_ok=True)
+            with open(HISTORY + ".tmp", "w") as f:
+                json.dump(self.history, f, indent=1)
+            os.replace(HISTORY + ".tmp", HISTORY)
+        except OSError as error:
+            print(f"build times not saved: {error}", file=sys.stderr)
 
-    def usual(self, run, step):
-        """Median time from the start of this step to the end of the whole build."""
+    def left(self, run, step):
+        """Median time this command took from this step to its end, minus what already passed."""
         past = self.history.get(run.repo, {}).get(step.key, [])
-        same = [p["left"] for p in past if p["command"] == run.command]
-        times = (same or [p["left"] for p in past])[:5]
-        return statistics.median(times) if times else None
+        same = [p["left"] for p in past if p["command"] == run.command][:5]
+        return statistics.median(same) - (self.uptime - step.born - step.slept) if same else None
 
     def report(self):
-        now = time.time()
-        out = []
+        """One entry per popup row; with several cargos in it, the one that should end last."""
+        out = {}
         for run in self.runs.values():
             if not run.running:
                 continue
             # The oldest compiler is the one holding the rest of the build.
-            step = min(run.running.values(), key=lambda s: s.start)
-            phase, percent = step.progress()
-            ends = [s.start + usual for s in run.running.values() if (usual := self.usual(run, s)) is not None]
-            out.append({
-                "project": run.project,
+            step = min(run.running.values(), key=lambda s: s.born)
+            phase, percent = step.progress(self.boot)
+            known = [left for s in run.running.values() if (left := self.left(run, s)) is not None]
+            entry = {
+                "group": run.group,
                 "crate": step.crate,
                 "others": len(run.running) - 1,
                 "phase": phase,
                 "percent": percent,
-                "elapsed": now - run.start,
-                "stepElapsed": now - step.start,
-                "left": max(ends) - now if ends else None,
-            })
-        return out
+                "elapsed": self.uptime - run.born,
+                "stepElapsed": self.uptime - step.born,
+                "left": max(known) if known else None,
+            }
+            other = out.get(run.group)
+            if other:
+                order = lambda e: float("inf") if e["left"] is None else e["left"]
+                compilers = entry["others"] + other["others"] + 1
+                entry = {**max(entry, other, key=order), "others": compilers}
+            out[run.group] = entry
+        return list(out.values())

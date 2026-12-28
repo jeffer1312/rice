@@ -234,7 +234,7 @@ StyledPopup {
         readonly property var modelData: root.rows[index] ?? ({ id: "", name: "", icon: "", detail: "", openedBy: "", age: 0, count: 0, main: 0, cpu: 0, mem: 0, swap: 0, disk: 0, rows: [] })
         readonly property bool expandable: modelData.rows.length > 0
         readonly property bool expanded: expandable && root.expandedId === modelData.id
-        readonly property var build: root.machine?.builds?.find(b => "build:" + b.project === modelData.id) ?? null
+        readonly property var build: root.machine?.builds?.find(b => b.group === modelData.id) ?? null
         readonly property string countText: {
             if (modelData.main > 1 && modelData.icon === "smart_toy") return Translation.tr("%1 sessions").arg(modelData.main);
             return modelData.count > 1 ? Translation.tr("%1 processes").arg(modelData.count) : "";
